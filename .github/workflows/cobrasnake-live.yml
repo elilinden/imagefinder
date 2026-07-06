@@ -44,6 +44,7 @@ jobs:
           DELAY: ${{ inputs.delay }}
         run: |
           mkdir -p candidate-list
+          : > candidate-list/live_candidates.jsonl
           python live_cobrasnake_matcher.py \
             --output discover_results \
             --page-limit "${PAGE_LIMIT}" \
@@ -57,16 +58,17 @@ jobs:
         with:
           name: live-candidates
           path: candidate-list
-          retention-days: 7
+          retention-days: 30
 
   scan:
     name: Scan chunk ${{ matrix.chunk }}
     runs-on: ubuntu-latest
     needs: discover
+    if: always()
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 2
       matrix:
         chunk:
           - 0
@@ -147,7 +149,7 @@ jobs:
         with:
           name: chunk-results-${{ matrix.chunk }}
           path: cobrasnake_live_results_chunk_${{ matrix.chunk }}
-          retention-days: 7
+          retention-days: 30
 
   combine:
     name: Combine results
@@ -183,4 +185,4 @@ jobs:
         with:
           name: cobrasnake-live-combined
           path: cobrasnake_live_combined
-          retention-days: 7
+          retention-days: 30

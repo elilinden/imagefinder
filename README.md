@@ -52,13 +52,21 @@ To run it without heating up your laptop:
 The workflow has three stages:
 
 - `discover`: crawls the live site once and uploads `live_candidates.jsonl`.
+  Candidate URLs are appended as they are found, so a discovery timeout can
+  still leave a partial candidate list artifact.
 - `scan`: splits that candidate list into 30 offset-based chunks.
 - `combine`: merges completed chunk logs into one final result folder.
+
+The default 30 chunks at 5,000 images each cover up to 150,000 discovered
+images.
 
 Each scan chunk writes every completed comparison immediately to
 `scan_log.jsonl`. If a chunk fails or times out, the uploaded artifact still
 contains the completed work from that chunk. Re-running the same command with
 the same output folder and `scan_log.jsonl` skips images already processed.
+A brand-new GitHub Actions run starts on fresh runners, so it does not
+automatically resume from a previous run unless those prior chunk artifacts are
+downloaded/restored into the same output paths.
 
 When the workflow finishes, download the artifact named:
 
@@ -78,7 +86,8 @@ The combined artifact also includes:
 - `errors.csv`: failed downloads or image decodes.
 
 Chunk artifacts are also uploaded as `chunk-results-*`. These are useful if a
-full run is interrupted before the combined artifact is produced.
+full run is interrupted before the combined artifact is produced. GitHub keeps
+the workflow artifacts for 30 days.
 
 ## Use the archive only if the live scan fails
 

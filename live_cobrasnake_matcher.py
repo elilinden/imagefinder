@@ -292,6 +292,13 @@ def write_candidates(candidates: list[LiveCandidate], path: Path) -> None:
             handle.write(json.dumps(asdict(candidate), sort_keys=True) + "\n")
 
 
+def append_candidate(path: Path, candidate: LiveCandidate) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(asdict(candidate), sort_keys=True) + "\n")
+        handle.flush()
+
+
 def read_candidates(path: Path) -> list[LiveCandidate]:
     candidates: dict[str, LiveCandidate] = {}
     with path.open(encoding="utf-8") as handle:
@@ -348,6 +355,7 @@ def crawl_live_site(
     session: requests.Session,
     limiter: RateLimiter,
     page_limit: int,
+    candidate_log: Optional[Path] = None,
 ) -> list[LiveCandidate]:
     discovered_pages = set(DEFAULT_SEEDS)
     discovered_pages.update(
@@ -356,6 +364,11 @@ def crawl_live_site(
     queue = sorted(discovered_pages)
     visited_pages: set[str] = set()
     candidates: dict[str, LiveCandidate] = {}
+    if candidate_log and candidate_log.exists():
+        candidates = {
+            canonical_image_key(candidate.image_url): candidate
+            for candidate in read_candidates(candidate_log)
+        }
 
     progress = tqdm(
         total=page_limit if page_limit else None,
@@ -390,11 +403,14 @@ def crawl_live_site(
             for image_url in sorted(images):
                 key = canonical_image_key(image_url)
                 if key not in candidates:
-                    candidates[key] = LiveCandidate(
+                    candidate = LiveCandidate(
                         image_url=image_url,
                         source_page=page_url,
                         fetch_url=low_bandwidth_fetch_url(image_url),
                     )
+                    candidates[key] = candidate
+                    if candidate_log:
+                        append_candidate(candidate_log, candidate)
 
             progress.set_postfix(
                 pages=len(visited_pages),
@@ -714,6 +730,11 @@ def main() -> int:
         parser.error("--max-images must be 0 or greater")
 
     limiter = RateLimiter(args.delay)
+    save_candidates_path = (
+        Path(args.save_candidates).expanduser().resolve()
+        if args.save_candidates
+        else None
+    )
     if args.candidates_file:
         candidates_path = Path(args.candidates_file).expanduser().resolve()
         print(f"\nPhase 1: loading live image candidates from {candidates_path}")
@@ -722,13 +743,17 @@ def main() -> int:
         session = requests.Session()
         session.headers.update({"User-Agent": USER_AGENT})
         print("\nPhase 1: crawling only the current live Cobrasnake website...")
-        candidates = crawl_live_site(session, limiter, args.page_limit)
+        candidates = crawl_live_site(
+            session,
+            limiter,
+            args.page_limit,
+            candidate_log=save_candidates_path,
+        )
         session.close()
 
-    if args.save_candidates:
-        candidates_path = Path(args.save_candidates).expanduser().resolve()
-        write_candidates(candidates, candidates_path)
-        print(f"Saved candidate list:\n  {candidates_path}")
+    if save_candidates_path:
+        write_candidates(candidates, save_candidates_path)
+        print(f"Saved candidate list:\n  {save_candidates_path}")
 
     if args.discover_only:
         print(f"\nDiscovered {len(candidates):,} unique live images.")
