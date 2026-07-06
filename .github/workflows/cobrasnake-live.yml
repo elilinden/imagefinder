@@ -25,6 +25,9 @@ jobs:
     name: Discover live image URLs
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      candidate_count: ${{ steps.chunk-matrix.outputs.candidate_count }}
+      matrix: ${{ steps.chunk-matrix.outputs.matrix }}
 
     steps:
       - uses: actions/checkout@v4
@@ -52,6 +55,52 @@ jobs:
             --save-candidates candidate-list/live_candidates.jsonl \
             --discover-only
 
+      - name: Build chunk matrix
+        id: chunk-matrix
+        if: always()
+        env:
+          CHUNK_SIZE: ${{ inputs.chunk_size }}
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import math
+          import os
+          from pathlib import Path
+
+          path = Path("candidate-list/live_candidates.jsonl")
+          candidate_count = 0
+          if path.exists():
+              with path.open(encoding="utf-8") as handle:
+                  candidate_count = sum(1 for line in handle if line.strip())
+
+          try:
+              chunk_size = max(1, int(os.environ.get("CHUNK_SIZE", "5000")))
+          except ValueError:
+              chunk_size = 5000
+
+          if candidate_count == 0:
+              chunks = [{
+                  "chunk": 0,
+                  "offset": 0,
+                  "limit": 0,
+                  "has_candidates": False,
+              }]
+          else:
+              chunk_count = math.ceil(candidate_count / chunk_size)
+              chunks = [
+                  {
+                      "chunk": index,
+                      "offset": index * chunk_size,
+                      "limit": min(chunk_size, candidate_count - index * chunk_size),
+                      "has_candidates": True,
+                  }
+                  for index in range(chunk_count)
+              ]
+
+          print(f"candidate_count={candidate_count}")
+          print("matrix=" + json.dumps({"include": chunks}, separators=(",", ":")))
+          PY
+
       - name: Upload candidate URL list
         if: always()
         uses: actions/upload-artifact@v4
@@ -69,38 +118,7 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 2
-      matrix:
-        chunk:
-          - 0
-          - 1
-          - 2
-          - 3
-          - 4
-          - 5
-          - 6
-          - 7
-          - 8
-          - 9
-          - 10
-          - 11
-          - 12
-          - 13
-          - 14
-          - 15
-          - 16
-          - 17
-          - 18
-          - 19
-          - 20
-          - 21
-          - 22
-          - 23
-          - 24
-          - 25
-          - 26
-          - 27
-          - 28
-          - 29
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@v4
@@ -119,25 +137,30 @@ jobs:
           name: live-candidates
           path: candidate-list
 
+      - name: Prepare chunk output
+        run: |
+          mkdir -p "cobrasnake_live_results_chunk_${{ matrix.chunk }}"
+          : > "cobrasnake_live_results_chunk_${{ matrix.chunk }}/scan_log.jsonl"
+
       - name: Run matcher chunk
+        if: matrix.has_candidates == true
         timeout-minutes: 330
         env:
-          CHUNK: ${{ matrix.chunk }}
-          CHUNK_SIZE: ${{ inputs.chunk_size }}
           WORKERS: ${{ inputs.workers }}
           DELAY: ${{ inputs.delay }}
+          OFFSET: ${{ matrix.offset }}
+          LIMIT: ${{ matrix.limit }}
         run: |
-          offset=$((CHUNK * CHUNK_SIZE))
           python live_cobrasnake_matcher.py \
             --refs references \
             --candidates-file candidate-list/live_candidates.jsonl \
-            --output "cobrasnake_live_results_chunk_${CHUNK}" \
-            --scan-log "cobrasnake_live_results_chunk_${CHUNK}/scan_log.jsonl" \
+            --output "cobrasnake_live_results_chunk_${{ matrix.chunk }}" \
+            --scan-log "cobrasnake_live_results_chunk_${{ matrix.chunk }}/scan_log.jsonl" \
             --top 75 \
             --workers "${WORKERS}" \
             --delay "${DELAY}" \
-            --image-offset "${offset}" \
-            --max-images "${CHUNK_SIZE}" \
+            --image-offset "${OFFSET}" \
+            --max-images "${LIMIT}" \
             --save-inliers 8 \
             --save-score 1000000000 \
             --rescore-inliers 8 \

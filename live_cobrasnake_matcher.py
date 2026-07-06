@@ -12,7 +12,6 @@ import json
 import re
 import sys
 import threading
-import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, asdict
@@ -26,6 +25,12 @@ import requests
 from bs4 import BeautifulSoup
 from tqdm import tqdm
 
+from matcher_http import (
+    RateLimiter,
+    RequestError,
+    get_thread_session as shared_thread_session,
+    request_with_retry as shared_request_with_retry,
+)
 from cobrasnake_matcher import FeatureMatcher, load_image_from_bytes, safe_filename
 
 BASE_URL = "https://www.thecobrasnake.com/"
@@ -66,21 +71,6 @@ EXCLUDED_PAGE_PREFIXES = (
 THREAD_LOCAL = threading.local()
 
 
-class RateLimiter:
-    def __init__(self, min_interval: float):
-        self.min_interval = max(0.0, min_interval)
-        self.lock = threading.Lock()
-        self.last = 0.0
-
-    def wait(self) -> None:
-        with self.lock:
-            now = time.monotonic()
-            pause = self.min_interval - (now - self.last)
-            if pause > 0:
-                time.sleep(pause)
-            self.last = time.monotonic()
-
-
 @dataclass(frozen=True)
 class LiveCandidate:
     image_url: str
@@ -101,6 +91,8 @@ class LiveResult:
     height: int
     local_image: str = ""
     error: str = ""
+    attempt_count: int = 0
+    http_status: int = 0
 
 
 def request_with_retry(
@@ -112,31 +104,16 @@ def request_with_retry(
     stream=False,
     attempts=5,
 ) -> requests.Response:
-    last_error = None
-    for attempt in range(attempts):
-        try:
-            limiter.wait()
-            response = session.get(
-                url,
-                timeout=timeout,
-                stream=stream,
-                allow_redirects=True,
-                headers={"User-Agent": USER_AGENT},
-            )
-            if response.status_code in (429, 500, 502, 503, 504):
-                retry_after = response.headers.get("Retry-After")
-                if retry_after and retry_after.replace(".", "", 1).isdigit():
-                    delay = float(retry_after)
-                else:
-                    delay = min(45, 2 ** attempt)
-                time.sleep(delay)
-                continue
-            response.raise_for_status()
-            return response
-        except Exception as exc:
-            last_error = exc
-            time.sleep(min(45, 2 ** attempt))
-    raise RuntimeError(f"Request failed: {url} ({last_error})")
+    return shared_request_with_retry(
+        session,
+        url,
+        limiter=limiter,
+        timeout=timeout,
+        stream=stream,
+        attempts=attempts,
+        user_agent=USER_AGENT,
+        backoff_cap=45,
+    )
 
 
 def clean_url(raw: str, page_url: str) -> Optional[str]:
@@ -195,12 +172,7 @@ def low_bandwidth_fetch_url(url: str, width: int = 750) -> str:
 
 
 def get_thread_session() -> requests.Session:
-    session = getattr(THREAD_LOCAL, "session", None)
-    if session is None:
-        session = requests.Session()
-        session.headers.update({"User-Agent": USER_AGENT})
-        THREAD_LOCAL.session = session
-    return session
+    return shared_thread_session(THREAD_LOCAL, user_agent=USER_AGENT)
 
 
 def sitemap_urls(
@@ -287,9 +259,11 @@ def canonical_image_key(url: str) -> str:
 
 def write_candidates(candidates: list[LiveCandidate], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
+    temp_path = path.with_suffix(path.suffix + ".tmp")
+    with temp_path.open("w", encoding="utf-8") as handle:
         for candidate in candidates:
             handle.write(json.dumps(asdict(candidate), sort_keys=True) + "\n")
+    temp_path.replace(path)
 
 
 def append_candidate(path: Path, candidate: LiveCandidate) -> None:
@@ -337,6 +311,8 @@ def read_scan_log(path: Path) -> dict[str, LiveResult]:
                     height=int(row.get("height") or 0),
                     local_image=row.get("local_image", ""),
                     error=row.get("error", ""),
+                    attempt_count=int(row.get("attempt_count") or 0),
+                    http_status=int(row.get("http_status") or 0),
                 )
             except Exception:
                 continue
@@ -344,11 +320,16 @@ def read_scan_log(path: Path) -> dict[str, LiveResult]:
     return results
 
 
-def append_scan_log(path: Path, result: LiveResult) -> None:
+def append_scan_log(
+    path: Path,
+    result: LiveResult,
+    lock: threading.Lock,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(asdict(result), sort_keys=True) + "\n")
-        handle.flush()
+    with lock:
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(asdict(result), sort_keys=True) + "\n")
+            handle.flush()
 
 
 def crawl_live_site(
@@ -524,6 +505,8 @@ def process_candidate(
             local_image=local_image,
         )
     except Exception as exc:
+        request_attempts = exc.attempts if isinstance(exc, RequestError) else 0
+        http_status = exc.status_code if isinstance(exc, RequestError) else 0
         return LiveResult(
             score=0.0,
             inliers=0,
@@ -535,6 +518,8 @@ def process_candidate(
             width=0,
             height=0,
             error=str(exc)[:300],
+            attempt_count=request_attempts,
+            http_status=http_status,
         )
 
 
@@ -552,7 +537,7 @@ def write_outputs(
     fields = [
         "score", "inliers", "good_matches", "method", "image_url",
         "fetch_url", "source_page", "width", "height",
-        "local_image", "error",
+        "local_image", "error", "attempt_count", "http_status",
     ]
     with (output_dir / "matches.csv").open(
         "w", newline="", encoding="utf-8"
@@ -567,7 +552,10 @@ def write_outputs(
     ) as handle:
         writer = csv.DictWriter(
             handle,
-            fieldnames=["image_url", "fetch_url", "source_page", "error"],
+            fieldnames=[
+                "image_url", "fetch_url", "source_page", "error",
+                "attempt_count", "http_status",
+            ],
         )
         writer.writeheader()
         for result in results:
@@ -578,6 +566,8 @@ def write_outputs(
                         "fetch_url": result.fetch_url,
                         "source_page": result.source_page,
                         "error": result.error,
+                        "attempt_count": result.attempt_count,
+                        "http_status": result.http_status,
                     }
                 )
 
@@ -714,6 +704,7 @@ def main() -> int:
         default=1500,
         help="Squarespace width for high-res rescoring; 0 disables it",
     )
+    parser.add_argument("--prefilter-good-matches", type=int, default=4)
     args = parser.parse_args()
 
     output_dir = Path(args.output).expanduser().resolve()
@@ -723,6 +714,7 @@ def main() -> int:
         if args.scan_log
         else output_dir / "scan_log.jsonl"
     )
+    scan_log_lock = threading.Lock()
 
     if args.image_offset < 0:
         parser.error("--image-offset must be 0 or greater")
@@ -781,11 +773,11 @@ def main() -> int:
     print("Preparing crop-resistant matcher from:")
     for ref in refs:
         print(f"  - {ref}")
-    matcher = FeatureMatcher(refs)
-    print(
-        f"Matcher: {matcher.method}; "
-        f"reference variants: {len(matcher.references)}"
+    matcher = FeatureMatcher(
+        refs,
+        prefilter_good_matches=args.prefilter_good_matches,
     )
+    print(f"Matcher: {matcher.method}; {matcher.diagnostic_summary()}")
 
     slice_urls = {candidate.image_url for candidate in candidates}
     previous = {
@@ -825,7 +817,7 @@ def main() -> int:
                 unit="image",
             ):
                 result = future.result()
-                append_scan_log(scan_log, result)
+                append_scan_log(scan_log, result, scan_log_lock)
                 results.append(result)
     except KeyboardInterrupt:
         print("\nStopped early. Writing the matches found so far.")

@@ -32,21 +32,18 @@ The script saves:
 from __future__ import annotations
 
 import argparse
-import base64
 import csv
 import hashlib
-import heapq
+import html
 import io
 import json
-import os
 import re
 import sys
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Optional
 from urllib.parse import urljoin, urlparse
 
 import cv2
@@ -56,6 +53,12 @@ from bs4 import BeautifulSoup
 from PIL import Image, ImageOps
 from tqdm import tqdm
 
+from matcher_http import (
+    RateLimiter,
+    RequestError,
+    get_thread_session,
+    request_with_retry,
+)
 
 CDX_ENDPOINT = "https://web.archive.org/cdx/search/cdx"
 WAYBACK_RAW = "https://web.archive.org/web/{timestamp}id_/{url}"
@@ -68,6 +71,7 @@ USER_AGENT = (
     "AppleWebKit/537.36 Chrome/150 Safari/537.36 "
     "CobrasnakeMatcher/1.0"
 )
+THREAD_LOCAL = threading.local()
 
 
 @dataclass
@@ -97,58 +101,8 @@ class MatchResult:
     width: int
     height: int
     error: str = ""
-
-
-class RateLimiter:
-    """Simple process-wide minimum delay between requests."""
-
-    def __init__(self, min_interval: float = 0.35):
-        self.min_interval = min_interval
-        self.lock = threading.Lock()
-        self.last = 0.0
-
-    def wait(self) -> None:
-        with self.lock:
-            now = time.monotonic()
-            wait_for = self.min_interval - (now - self.last)
-            if wait_for > 0:
-                time.sleep(wait_for)
-            self.last = time.monotonic()
-
-
-def request_with_retry(
-    session: requests.Session,
-    url: str,
-    *,
-    params=None,
-    timeout=(15, 45),
-    stream=False,
-    limiter: Optional[RateLimiter] = None,
-    attempts: int = 6,
-) -> requests.Response:
-    last_error = None
-    for attempt in range(attempts):
-        try:
-            if limiter:
-                limiter.wait()
-            response = session.get(
-                url,
-                params=params,
-                timeout=timeout,
-                stream=stream,
-                allow_redirects=True,
-            )
-            if response.status_code in (429, 500, 502, 503, 504):
-                retry_after = response.headers.get("Retry-After")
-                sleep_for = float(retry_after) if retry_after and retry_after.isdigit() else min(60, 2 ** attempt)
-                time.sleep(sleep_for)
-                continue
-            response.raise_for_status()
-            return response
-        except Exception as exc:
-            last_error = exc
-            time.sleep(min(60, 2 ** attempt))
-    raise RuntimeError(f"Request failed after {attempts} attempts: {url} ({last_error})")
+    attempt_count: int = 0
+    http_status: int = 0
 
 
 def cdx_query(
@@ -160,31 +114,52 @@ def cdx_query(
     mimetype_filter: str,
     collapse: str,
     limit: int,
+    page_size: int,
     limiter: RateLimiter,
-) -> list[dict]:
-    params = [
+) -> tuple[list[dict], int]:
+    fields = ["timestamp", "original", "mimetype", "statuscode", "digest", "length"]
+    base_params = [
         ("url", domain),
         ("matchType", "domain"),
-        ("output", "json"),
-        ("fl", "timestamp,original,mimetype,statuscode,digest,length"),
+        ("output", "txt"),
+        ("fl", ",".join(fields)),
         ("filter", "statuscode:200"),
         ("filter", f"mimetype:{mimetype_filter}"),
         ("collapse", collapse),
         ("from", str(from_year)),
         ("to", str(to_year)),
-        ("limit", str(limit)),
+        ("limit", str(max(1, page_size))),
+        ("showResumeKey", "true"),
     ]
-    response = request_with_retry(session, CDX_ENDPOINT, params=params, limiter=limiter)
-    try:
-        payload = response.json()
-    except Exception as exc:
-        preview = response.text[:500]
-        raise RuntimeError(f"CDX returned non-JSON data: {preview}") from exc
+    rows: list[dict] = []
+    resume_key = ""
+    pages = 0
 
-    if not payload:
-        return []
-    header, *rows = payload
-    return [dict(zip(header, row)) for row in rows if len(row) == len(header)]
+    while True:
+        params = list(base_params)
+        if resume_key:
+            params.append(("resumeKey", resume_key))
+        response = request_with_retry(session, CDX_ENDPOINT, params=params, limiter=limiter)
+        pages += 1
+
+        next_resume_key = ""
+        page_rows = 0
+        for line in response.text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split(" ", len(fields) - 1)
+            if len(parts) == len(fields) and parts[0].isdigit():
+                rows.append(dict(zip(fields, parts)))
+                page_rows += 1
+                if limit > 0 and len(rows) >= limit:
+                    return rows[:limit], pages
+            else:
+                next_resume_key = line
+
+        if not next_resume_key or page_rows == 0:
+            return rows, pages
+        resume_key = next_resume_key
 
 
 def direct_image_candidates(
@@ -193,9 +168,10 @@ def direct_image_candidates(
     from_year: int,
     to_year: int,
     cdx_limit: int,
+    cdx_page_size: int,
     limiter: RateLimiter,
-) -> list[Candidate]:
-    rows = cdx_query(
+) -> tuple[list[Candidate], int]:
+    rows, cdx_pages = cdx_query(
         session,
         domain=domain,
         from_year=from_year,
@@ -203,6 +179,7 @@ def direct_image_candidates(
         mimetype_filter="image/.*",
         collapse="digest",
         limit=cdx_limit,
+        page_size=cdx_page_size,
         limiter=limiter,
     )
     candidates = []
@@ -230,7 +207,7 @@ def direct_image_candidates(
                 length=length,
             )
         )
-    return candidates
+    return candidates, cdx_pages
 
 
 def discover_embedded_candidates(
@@ -239,10 +216,11 @@ def discover_embedded_candidates(
     from_year: int,
     to_year: int,
     cdx_limit: int,
+    cdx_page_size: int,
     page_limit: int,
     limiter: RateLimiter,
-) -> list[Candidate]:
-    rows = cdx_query(
+) -> tuple[list[Candidate], int]:
+    rows, cdx_pages = cdx_query(
         session,
         domain=domain,
         from_year=from_year,
@@ -250,6 +228,7 @@ def discover_embedded_candidates(
         mimetype_filter="text/html",
         collapse="urlkey",
         limit=cdx_limit,
+        page_size=cdx_page_size,
         limiter=limiter,
     )
     if page_limit > 0:
@@ -309,7 +288,7 @@ def discover_embedded_candidates(
                     original=absolute,
                     source_page=page_original,
                 )
-    return list(found.values())
+    return list(found.values()), cdx_pages
 
 
 def load_image_from_bytes(data: bytes) -> Optional[np.ndarray]:
@@ -342,28 +321,24 @@ def resize_for_features(image: np.ndarray, max_side: int = 1100) -> np.ndarray:
 
 
 def make_reference_variants(image: np.ndarray) -> list[np.ndarray]:
-    """Generate crops that remove likely blurred side padding."""
+    """Keep the full image plus one central crop for blurred side padding."""
     h, w = image.shape[:2]
     variants = [image]
-    crop_specs = [
-        (0.08, 0.08, 0.00, 0.00),
-        (0.15, 0.15, 0.00, 0.00),
-        (0.22, 0.22, 0.00, 0.00),
-        (0.28, 0.28, 0.00, 0.00),
-        (0.12, 0.12, 0.05, 0.05),
-        (0.20, 0.20, 0.05, 0.05),
-    ]
-    for left, right, top, bottom in crop_specs:
-        x1, x2 = int(w * left), int(w * (1 - right))
-        y1, y2 = int(h * top), int(h * (1 - bottom))
-        if x2 - x1 >= 80 and y2 - y1 >= 80:
-            variants.append(image[y1:y2, x1:x2])
+    x1, x2 = int(w * 0.15), int(w * 0.85)
+    if x2 - x1 >= 80 and h >= 80:
+        variants.append(image[:, x1:x2])
     return variants
 
 
 class FeatureMatcher:
-    def __init__(self, reference_paths: list[Path]):
+    def __init__(
+        self,
+        reference_paths: list[Path],
+        *,
+        prefilter_good_matches: int = 4,
+    ):
         self.method = "SIFT"
+        self.prefilter_good_matches = max(0, prefilter_good_matches)
         try:
             self.detector = cv2.SIFT_create(nfeatures=2500, contrastThreshold=0.025)
             self.norm = cv2.NORM_L2
@@ -373,6 +348,8 @@ class FeatureMatcher:
             self.norm = cv2.NORM_HAMMING
 
         self.references = []
+        self.full_references = []
+        self.total_descriptors = 0
         for path in reference_paths:
             data = path.read_bytes()
             image = load_image_from_bytes(data)
@@ -383,16 +360,27 @@ class FeatureMatcher:
                 prepared = self._prepare(variant)
                 keypoints, descriptors = self.detector.detectAndCompute(prepared, None)
                 if descriptors is not None and len(keypoints) >= 8:
-                    self.references.append(
-                        {
-                            "name": f"{path.name}#crop{idx}",
-                            "keypoints": keypoints,
-                            "descriptors": descriptors,
-                            "shape": prepared.shape[:2],
-                        }
-                    )
+                    reference = {
+                        "name": f"{path.name}#crop{idx}",
+                        "keypoints": keypoints,
+                        "descriptors": descriptors,
+                        "shape": prepared.shape[:2],
+                        "is_full": idx == 0,
+                    }
+                    self.references.append(reference)
+                    self.total_descriptors += len(descriptors)
+                    if idx == 0:
+                        self.full_references.append(reference)
         if not self.references:
             raise RuntimeError("No usable feature descriptors were found in the reference images.")
+
+    def diagnostic_summary(self) -> str:
+        return (
+            f"full references: {len(self.full_references)}; "
+            f"usable variants: {len(self.references)}; "
+            f"reference descriptors: {self.total_descriptors:,}; "
+            f"prefilter good-match threshold: {self.prefilter_good_matches}"
+        )
 
     def _prepare(self, image: np.ndarray) -> np.ndarray:
         image = resize_for_features(image)
@@ -401,25 +389,44 @@ class FeatureMatcher:
         clahe = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8))
         return clahe.apply(gray)
 
+    def _good_matches(self, matcher: cv2.BFMatcher, ref: dict, cand_desc) -> list:
+        try:
+            pairs = matcher.knnMatch(ref["descriptors"], cand_desc, k=2)
+        except cv2.error:
+            return []
+
+        ratio = 0.76 if self.method == "SIFT" else 0.80
+        good = []
+        for pair in pairs:
+            if len(pair) != 2:
+                continue
+            m, n = pair
+            if m.distance < ratio * n.distance:
+                good.append(m)
+        return good
+
     def compare(self, candidate_image: np.ndarray) -> tuple[float, int, int]:
         prepared = self._prepare(candidate_image)
         cand_kp, cand_desc = self.detector.detectAndCompute(prepared, None)
         if cand_desc is None or len(cand_kp) < 8:
             return 0.0, 0, 0
 
+        matcher = cv2.BFMatcher(self.norm)
+        if self.prefilter_good_matches > 0:
+            passed_prefilter = any(
+                len(self._good_matches(matcher, ref, cand_desc))
+                >= self.prefilter_good_matches
+                for ref in self.full_references
+            )
+            if not passed_prefilter:
+                return 0.0, 0, 0
+
         best_score = 0.0
         best_inliers = 0
         best_good = 0
 
         for ref in self.references:
-            matcher = cv2.BFMatcher(self.norm)
-            try:
-                pairs = matcher.knnMatch(ref["descriptors"], cand_desc, k=2)
-            except cv2.error:
-                continue
-
-            ratio = 0.76 if self.method == "SIFT" else 0.80
-            good = [m for m, n in pairs if m.distance < ratio * n.distance]
+            good = self._good_matches(matcher, ref, cand_desc)
             if len(good) < 4:
                 continue
 
@@ -498,6 +505,8 @@ def read_scan_log(path: Path) -> dict[str, MatchResult]:
         for line in handle:
             try:
                 item = json.loads(line)
+                item.setdefault("attempt_count", 0)
+                item.setdefault("http_status", 0)
                 result = MatchResult(**item)
                 results[result.original] = result
             except Exception:
@@ -509,6 +518,7 @@ def append_scan_log(path: Path, result: MatchResult, lock: threading.Lock) -> No
     with lock:
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(asdict(result), ensure_ascii=False) + "\n")
+            handle.flush()
 
 
 def process_candidate(
@@ -519,8 +529,7 @@ def process_candidate(
     log_path: Path,
     log_lock: threading.Lock,
 ) -> MatchResult:
-    session = requests.Session()
-    session.headers.update({"User-Agent": USER_AGENT})
+    session = get_thread_session(THREAD_LOCAL, user_agent=USER_AGENT)
     try:
         data = fetch_image_bytes(session, candidate, limiter)
         image = load_image_from_bytes(data)
@@ -553,6 +562,8 @@ def process_candidate(
             target.write_bytes(data)
 
     except Exception as exc:
+        request_attempts = exc.attempts if isinstance(exc, RequestError) else 0
+        http_status = exc.status_code if isinstance(exc, RequestError) else 0
         result = MatchResult(
             score=0.0,
             inliers=0,
@@ -565,9 +576,9 @@ def process_candidate(
             width=0,
             height=0,
             error=str(exc)[:300],
+            attempt_count=request_attempts,
+            http_status=http_status,
         )
-    finally:
-        session.close()
 
     append_scan_log(log_path, result, log_lock)
     return result
@@ -584,11 +595,34 @@ def write_results(results: list[MatchResult], output_dir: Path, top_n: int) -> N
     with csv_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(asdict(ranked[0]).keys()) if ranked else [
             "score", "inliers", "good_matches", "method", "timestamp", "original",
-            "archive_url", "source_page", "width", "height", "error"
+            "archive_url", "source_page", "width", "height", "error",
+            "attempt_count", "http_status",
         ])
         writer.writeheader()
         for result in ranked:
             writer.writerow(asdict(result))
+
+    with (output_dir / "errors.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=[
+                "image_url", "fetch_url", "source_page", "error",
+                "attempt_count", "http_status",
+            ],
+        )
+        writer.writeheader()
+        for result in results:
+            if result.error:
+                writer.writerow(
+                    {
+                        "image_url": result.original,
+                        "fetch_url": result.archive_url,
+                        "source_page": result.source_page,
+                        "error": result.error,
+                        "attempt_count": result.attempt_count,
+                        "http_status": result.http_status,
+                    }
+                )
 
     cards = []
     for index, result in enumerate(ranked, start=1):
@@ -600,16 +634,16 @@ def write_results(results: list[MatchResult], output_dir: Path, top_n: int) -> N
         image_src = f"candidate_images/{local_name}" if local_path.exists() else result.archive_url
         cards.append(f"""
         <article class="card">
-          <a href="{html_escape(result.archive_url)}" target="_blank" rel="noreferrer">
-            <img src="{html_escape(image_src)}" loading="lazy" alt="Candidate {index}">
+          <a href="{html.escape(result.archive_url)}" target="_blank" rel="noreferrer">
+            <img src="{html.escape(image_src)}" loading="lazy" alt="Candidate {index}">
           </a>
           <div class="details">
             <h2>#{index} — score {result.score:.1f}</h2>
             <p><b>Geometric inliers:</b> {result.inliers} &nbsp; <b>Good matches:</b> {result.good_matches}</p>
-            <p><b>Archived:</b> {html_escape(result.timestamp)}</p>
-            <p class="url">{html_escape(result.original)}</p>
-            <p><a href="{html_escape(result.archive_url)}" target="_blank" rel="noreferrer">Open archived image</a></p>
-            {f'<p><b>Found on page:</b> {html_escape(result.source_page)}</p>' if result.source_page else ''}
+            <p><b>Archived:</b> {html.escape(result.timestamp)}</p>
+            <p class="url">{html.escape(result.original)}</p>
+            <p><a href="{html.escape(result.archive_url)}" target="_blank" rel="noreferrer">Open archived image</a></p>
+            {f'<p><b>Found on page:</b> {html.escape(result.source_page)}</p>' if result.source_page else ''}
           </div>
         </article>
         """)
@@ -644,15 +678,6 @@ h1 {{ margin-bottom: 4px; }}
     (output_dir / "top_matches.html").write_text(html, encoding="utf-8")
 
 
-def html_escape(value: str) -> str:
-    return (
-        value.replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-    )
-
-
 def collect_reference_paths(ref_arg: str) -> list[Path]:
     path = Path(ref_arg).expanduser().resolve()
     if path.is_file():
@@ -677,7 +702,9 @@ def main() -> int:
     parser.add_argument("--top", type=int, default=75)
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--delay", type=float, default=0.40, help="Minimum seconds between archive requests")
-    parser.add_argument("--cdx-limit", type=int, default=50000)
+    parser.add_argument("--cdx-limit", type=int, default=0, help="Maximum CDX rows per query; 0 means no limit")
+    parser.add_argument("--cdx-page-size", type=int, default=50000)
+    parser.add_argument("--prefilter-good-matches", type=int, default=4)
     parser.add_argument("--max-images", type=int, default=0, help="0 means no limit")
     parser.add_argument(
         "--discover-pages",
@@ -701,6 +728,10 @@ def main() -> int:
         parser.error("--from-year must not be later than --to-year")
     if args.workers < 1 or args.workers > 8:
         parser.error("--workers must be between 1 and 8")
+    if args.cdx_limit < 0:
+        parser.error("--cdx-limit must be 0 or greater")
+    if args.cdx_page_size < 1:
+        parser.error("--cdx-page-size must be at least 1")
 
     output_dir = Path(args.output).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -714,8 +745,11 @@ def main() -> int:
         print(f"  - {path}")
 
     print("\nPreparing crop-resistant feature matcher...")
-    matcher = FeatureMatcher(reference_paths)
-    print(f"Matcher: {matcher.method}; usable reference variants: {len(matcher.references)}")
+    matcher = FeatureMatcher(
+        reference_paths,
+        prefilter_good_matches=args.prefilter_good_matches,
+    )
+    print(f"Matcher: {matcher.method}; {matcher.diagnostic_summary()}")
 
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT})
@@ -724,26 +758,31 @@ def main() -> int:
         f"\nGetting archived image index for {args.domain}, "
         f"{args.from_year}–{args.to_year}..."
     )
-    direct = direct_image_candidates(
+    direct, direct_cdx_pages = direct_image_candidates(
         session,
         args.domain,
         args.from_year,
         args.to_year,
         args.cdx_limit,
+        args.cdx_page_size,
         limiter,
     )
-    print(f"Direct archived image candidates: {len(direct):,}")
+    print(
+        f"Direct archived image candidates: {len(direct):,} "
+        f"from {direct_cdx_pages:,} CDX page(s)"
+    )
 
     candidates_by_url: dict[str, Candidate] = {c.original: c for c in direct}
 
     if args.discover_pages:
         print("\nDeep pass enabled: discovering images embedded in archived HTML pages...")
-        embedded = discover_embedded_candidates(
+        embedded, embedded_cdx_pages = discover_embedded_candidates(
             session,
             args.domain,
             args.from_year,
             args.to_year,
             args.cdx_limit,
+            args.cdx_page_size,
             args.page_limit,
             limiter,
         )
@@ -752,10 +791,12 @@ def main() -> int:
             candidates_by_url.setdefault(candidate.original, candidate)
         print(
             f"Embedded/CDN candidates discovered: {len(embedded):,}; "
-            f"new unique candidates added: {len(candidates_by_url) - before:,}"
+            f"new unique candidates added: {len(candidates_by_url) - before:,}; "
+            f"CDX pages loaded: {embedded_cdx_pages:,}"
         )
 
     session.close()
+    print(f"Total unique archive candidates loaded: {len(candidates_by_url):,}")
 
     candidates = list(candidates_by_url.values())
     if args.max_images > 0:

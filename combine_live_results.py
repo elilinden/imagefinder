@@ -54,6 +54,8 @@ def read_results(root: Path, output_dir: Path) -> list[LiveResult]:
                         height=int(row.get("height") or 0),
                         local_image=local_image,
                         error=row.get("error", ""),
+                        attempt_count=int(row.get("attempt_count") or 0),
+                        http_status=int(row.get("http_status") or 0),
                     )
                 )
 
