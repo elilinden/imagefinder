@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import shutil
 from pathlib import Path
 
@@ -13,10 +14,18 @@ def read_results(root: Path, output_dir: Path) -> list[LiveResult]:
     results: list[LiveResult] = []
     seen: set[str] = set()
 
-    for csv_path in sorted(root.glob("**/matches.csv")):
-        chunk_dir = csv_path.parent
-        with csv_path.open(newline="", encoding="utf-8") as handle:
-            for row in csv.DictReader(handle):
+    log_paths = sorted(root.glob("**/scan_log.jsonl"))
+    if not log_paths:
+        log_paths = sorted(root.glob("**/matches.csv"))
+
+    for path in log_paths:
+        chunk_dir = path.parent
+        with path.open(newline="", encoding="utf-8") as handle:
+            if path.suffix == ".csv":
+                rows = csv.DictReader(handle)
+            else:
+                rows = (json.loads(line) for line in handle if line.strip())
+            for row in rows:
                 image_url = row.get("image_url", "")
                 if not image_url or image_url in seen:
                     continue

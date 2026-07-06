@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import csv
 import html
+import json
 import re
 import sys
 import threading
@@ -50,6 +51,19 @@ IMG_ATTRS = (
     "src", "data-src", "data-image", "data-original", "data-lazy-src",
     "data-url", "content"
 )
+EXCLUDED_PAGE_PREFIXES = (
+    "/cart",
+    "/account",
+    "/search",
+    "/shop",
+    "/press",
+    "/about",
+    "/contact",
+    "/privacy",
+    "/terms",
+    "/portfolio",
+)
+THREAD_LOCAL = threading.local()
 
 
 class RateLimiter:
@@ -149,7 +163,7 @@ def is_live_page_url(url: str) -> bool:
     path = parsed.path.lower()
     if IMAGE_EXT_RE.search(path):
         return False
-    if path.startswith(("/cart", "/account", "/search")):
+    if path.startswith(EXCLUDED_PAGE_PREFIXES):
         return False
     return True
 
@@ -178,6 +192,15 @@ def low_bandwidth_fetch_url(url: str, width: int = 750) -> str:
     query = dict(parse_qsl(parsed.query, keep_blank_values=True))
     query["format"] = f"{width}w"
     return urlunparse(parsed._replace(query=urlencode(query)))
+
+
+def get_thread_session() -> requests.Session:
+    session = getattr(THREAD_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        session.headers.update({"User-Agent": USER_AGENT})
+        THREAD_LOCAL.session = session
+    return session
 
 
 def sitemap_urls(
@@ -260,6 +283,65 @@ def extract_from_page(page_url: str, body: bytes) -> tuple[set[str], set[str]]:
 def canonical_image_key(url: str) -> str:
     parsed = urlparse(url)
     return urlunparse(parsed._replace(query="", fragment=""))
+
+
+def write_candidates(candidates: list[LiveCandidate], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        for candidate in candidates:
+            handle.write(json.dumps(asdict(candidate), sort_keys=True) + "\n")
+
+
+def read_candidates(path: Path) -> list[LiveCandidate]:
+    candidates: dict[str, LiveCandidate] = {}
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            candidate = LiveCandidate(
+                image_url=row["image_url"],
+                source_page=row["source_page"],
+                fetch_url=row.get("fetch_url") or low_bandwidth_fetch_url(row["image_url"]),
+            )
+            candidates[canonical_image_key(candidate.image_url)] = candidate
+    return [candidates[key] for key in sorted(candidates)]
+
+
+def read_scan_log(path: Path) -> dict[str, LiveResult]:
+    results: dict[str, LiveResult] = {}
+    if not path.exists():
+        return results
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+                result = LiveResult(
+                    score=float(row.get("score") or 0),
+                    inliers=int(row.get("inliers") or 0),
+                    good_matches=int(row.get("good_matches") or 0),
+                    method=row.get("method", ""),
+                    image_url=row["image_url"],
+                    fetch_url=row.get("fetch_url", ""),
+                    source_page=row.get("source_page", ""),
+                    width=int(row.get("width") or 0),
+                    height=int(row.get("height") or 0),
+                    local_image=row.get("local_image", ""),
+                    error=row.get("error", ""),
+                )
+            except Exception:
+                continue
+            results[result.image_url] = result
+    return results
+
+
+def append_scan_log(path: Path, result: LiveResult) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(asdict(result), sort_keys=True) + "\n")
+        handle.flush()
 
 
 def crawl_live_site(
@@ -360,8 +442,11 @@ def process_candidate(
     limiter: RateLimiter,
     save_threshold: int,
     save_score: float,
+    rescore_inliers: int,
+    rescore_score: float,
+    rescore_width: int,
 ) -> LiveResult:
-    session = requests.Session()
+    session = get_thread_session()
     try:
         data = fetch_bytes(session, candidate.fetch_url, limiter)
         image = load_image_from_bytes(data)
@@ -372,6 +457,33 @@ def process_candidate(
             raise RuntimeError("Image too small")
 
         score, inliers, good = matcher.compare(image)
+        fetch_url = candidate.fetch_url
+
+        if (
+            rescore_width > 0
+            and (inliers >= rescore_inliers or score >= rescore_score)
+        ):
+            high_fetch_url = low_bandwidth_fetch_url(
+                candidate.image_url,
+                width=rescore_width,
+            )
+            if high_fetch_url != candidate.fetch_url:
+                try:
+                    high_data = fetch_bytes(session, high_fetch_url, limiter)
+                    high_image = load_image_from_bytes(high_data)
+                    if high_image is not None and min(high_image.shape[:2]) >= 45:
+                        high_score, high_inliers, high_good = matcher.compare(high_image)
+                        if (high_score, high_inliers, high_good) >= (score, inliers, good):
+                            data = high_data
+                            image = high_image
+                            score = high_score
+                            inliers = high_inliers
+                            good = high_good
+                            h, w = image.shape[:2]
+                            fetch_url = high_fetch_url
+                except Exception:
+                    pass
+
         local_image = ""
         if inliers >= save_threshold or score >= save_score:
             extension = Path(urlparse(candidate.image_url).path).suffix.lower()
@@ -389,7 +501,7 @@ def process_candidate(
             good_matches=good,
             method=matcher.method,
             image_url=candidate.image_url,
-            fetch_url=candidate.fetch_url,
+            fetch_url=fetch_url,
             source_page=candidate.source_page,
             width=w,
             height=h,
@@ -408,8 +520,6 @@ def process_candidate(
             height=0,
             error=str(exc)[:300],
         )
-    finally:
-        session.close()
 
 
 def write_outputs(
@@ -435,6 +545,25 @@ def write_outputs(
         writer.writeheader()
         for result in ranked:
             writer.writerow(asdict(result))
+
+    with (output_dir / "errors.csv").open(
+        "w", newline="", encoding="utf-8"
+    ) as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=["image_url", "fetch_url", "source_page", "error"],
+        )
+        writer.writeheader()
+        for result in results:
+            if result.error:
+                writer.writerow(
+                    {
+                        "image_url": result.image_url,
+                        "fetch_url": result.fetch_url,
+                        "source_page": result.source_page,
+                        "error": result.error,
+                    }
+                )
 
     cards = []
     for i, result in enumerate(ranked, 1):
@@ -514,6 +643,10 @@ def main() -> int:
     )
     parser.add_argument("--refs", default="references")
     parser.add_argument("--output", default="cobrasnake_live_results")
+    parser.add_argument("--scan-log", default="")
+    parser.add_argument("--candidates-file", default="")
+    parser.add_argument("--save-candidates", default="")
+    parser.add_argument("--discover-only", action="store_true")
     parser.add_argument("--top", type=int, default=75)
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--delay", type=float, default=0.30)
@@ -547,33 +680,59 @@ def main() -> int:
         default=45,
         help="Also save images with at least this score",
     )
+    parser.add_argument(
+        "--rescore-inliers",
+        type=int,
+        default=8,
+        help="High-res rescore images with at least this many low-res inliers",
+    )
+    parser.add_argument(
+        "--rescore-score",
+        type=float,
+        default=1000000000,
+        help="Also high-res rescore images with at least this low-res score",
+    )
+    parser.add_argument(
+        "--rescore-width",
+        type=int,
+        default=1500,
+        help="Squarespace width for high-res rescoring; 0 disables it",
+    )
     args = parser.parse_args()
 
     output_dir = Path(args.output).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    refs = collect_refs(args.refs)
-    print("Preparing crop-resistant matcher from:")
-    for ref in refs:
-        print(f"  - {ref}")
-    matcher = FeatureMatcher(refs)
-    print(
-        f"Matcher: {matcher.method}; "
-        f"reference variants: {len(matcher.references)}"
+    scan_log = (
+        Path(args.scan_log).expanduser().resolve()
+        if args.scan_log
+        else output_dir / "scan_log.jsonl"
     )
-
-    limiter = RateLimiter(args.delay)
-    session = requests.Session()
-    session.headers.update({"User-Agent": USER_AGENT})
-
-    print("\nPhase 1: crawling only the current live Cobrasnake website...")
-    candidates = crawl_live_site(session, limiter, args.page_limit)
-    session.close()
 
     if args.image_offset < 0:
         parser.error("--image-offset must be 0 or greater")
     if args.max_images < 0:
         parser.error("--max-images must be 0 or greater")
+
+    limiter = RateLimiter(args.delay)
+    if args.candidates_file:
+        candidates_path = Path(args.candidates_file).expanduser().resolve()
+        print(f"\nPhase 1: loading live image candidates from {candidates_path}")
+        candidates = read_candidates(candidates_path)
+    else:
+        session = requests.Session()
+        session.headers.update({"User-Agent": USER_AGENT})
+        print("\nPhase 1: crawling only the current live Cobrasnake website...")
+        candidates = crawl_live_site(session, limiter, args.page_limit)
+        session.close()
+
+    if args.save_candidates:
+        candidates_path = Path(args.save_candidates).expanduser().resolve()
+        write_candidates(candidates, candidates_path)
+        print(f"Saved candidate list:\n  {candidates_path}")
+
+    if args.discover_only:
+        print(f"\nDiscovered {len(candidates):,} unique live images.")
+        return 0
 
     total_candidates = len(candidates)
     if args.image_offset:
@@ -593,7 +752,28 @@ def main() -> int:
         "temporarily and discarded unless they look like a match.\n"
     )
 
-    results: list[LiveResult] = []
+    refs = collect_refs(args.refs)
+    print("Preparing crop-resistant matcher from:")
+    for ref in refs:
+        print(f"  - {ref}")
+    matcher = FeatureMatcher(refs)
+    print(
+        f"Matcher: {matcher.method}; "
+        f"reference variants: {len(matcher.references)}"
+    )
+
+    slice_urls = {candidate.image_url for candidate in candidates}
+    previous = {
+        url: result
+        for url, result in read_scan_log(scan_log).items()
+        if url in slice_urls
+    }
+    pending = [c for c in candidates if c.image_url not in previous]
+    print(f"Already scanned in this slice: {len(previous):,}")
+    print(f"Pending in this slice: {len(pending):,}")
+    print(f"Checkpoint log: {scan_log}\n")
+
+    results: list[LiveResult] = list(previous.values())
     try:
         with ThreadPoolExecutor(
             max_workers=max(1, min(args.workers, 6))
@@ -607,8 +787,11 @@ def main() -> int:
                     limiter,
                     args.save_inliers,
                     args.save_score,
+                    args.rescore_inliers,
+                    args.rescore_score,
+                    args.rescore_width,
                 ): candidate
-                for candidate in candidates
+                for candidate in pending
             }
             for future in tqdm(
                 as_completed(futures),
@@ -616,10 +799,17 @@ def main() -> int:
                 desc="Comparing live images",
                 unit="image",
             ):
-                results.append(future.result())
+                result = future.result()
+                append_scan_log(scan_log, result)
+                results.append(result)
     except KeyboardInterrupt:
         print("\nStopped early. Writing the matches found so far.")
 
+    results = [
+        result
+        for url, result in read_scan_log(scan_log).items()
+        if url in slice_urls
+    ]
     write_outputs(results, output_dir, args.top)
     ranked = sorted(
         [r for r in results if not r.error],

@@ -29,6 +29,57 @@ The script still has to transfer each candidate image once in order to compare
 it visually. The current live site should be a much smaller and faster first
 pass than the complete Wayback archive.
 
+## Run the full live scan on GitHub Actions
+
+The repository includes a workflow at:
+
+```text
+.github/workflows/cobrasnake-live.yml
+```
+
+To run it without heating up your laptop:
+
+1. Open the repository on GitHub.
+2. Click **Actions**.
+3. Choose **Cobrasnake live matcher**.
+4. Click **Run workflow**.
+5. Keep the defaults unless you want a smaller test run:
+   - `chunk_size`: `5000`
+   - `page_limit`: `0`
+   - `workers`: `2`
+   - `delay`: `0.5`
+
+The workflow has three stages:
+
+- `discover`: crawls the live site once and uploads `live_candidates.jsonl`.
+- `scan`: splits that candidate list into 30 offset-based chunks.
+- `combine`: merges completed chunk logs into one final result folder.
+
+Each scan chunk writes every completed comparison immediately to
+`scan_log.jsonl`. If a chunk fails or times out, the uploaded artifact still
+contains the completed work from that chunk. Re-running the same command with
+the same output folder and `scan_log.jsonl` skips images already processed.
+
+When the workflow finishes, download the artifact named:
+
+```text
+cobrasnake-live-combined
+```
+
+Open this file from the downloaded artifact:
+
+```text
+top_matches.html
+```
+
+The combined artifact also includes:
+
+- `matches.csv`: the top ranked successful matches.
+- `errors.csv`: failed downloads or image decodes.
+
+Chunk artifacts are also uploaded as `chunk-results-*`. These are useful if a
+full run is interrupted before the combined artifact is produced.
+
 ## Use the archive only if the live scan fails
 
 Fast Wayback image-index scan:
@@ -56,7 +107,9 @@ Scan at most 100 live pages and compare at most 1,000 images:
 python3 live_cobrasnake_matcher.py \
   --refs references \
   --page-limit 100 \
-  --max-images 1000
+  --max-images 1000 \
+  --workers 1 \
+  --delay 0.75
 ```
 
 ## Reading the results
