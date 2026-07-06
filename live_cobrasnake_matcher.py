@@ -1,0 +1,645 @@
+#!/usr/bin/env python3
+# Crawls only the current live thecobrasnake.com website, discovers gallery
+# pages and image/CDN URLs, and compares those images with cropped references.
+# Images are fetched temporarily and discarded unless they look like matches.
+
+from __future__ import annotations
+
+import argparse
+import csv
+import html
+import re
+import sys
+import threading
+import time
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, asdict
+from pathlib import Path
+from typing import Optional
+from urllib.parse import (
+    urljoin, urlparse, urlunparse, parse_qsl, urlencode
+)
+
+import requests
+from bs4 import BeautifulSoup
+from tqdm import tqdm
+
+from cobrasnake_matcher import FeatureMatcher, load_image_from_bytes, safe_filename
+
+BASE_URL = "https://www.thecobrasnake.com/"
+DEFAULT_SEEDS = [
+    BASE_URL,
+    "https://www.thecobrasnake.com/lifestyle",
+    "https://www.thecobrasnake.com/throwback",
+]
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 Chrome/150 Safari/537.36 "
+    "CobrasnakeLiveMatcher/1.0"
+)
+MAX_DOWNLOAD_BYTES = 14 * 1024 * 1024
+IMAGE_EXT_RE = re.compile(
+    r"\.(?:jpe?g|png|webp|gif|bmp|tiff?)(?:$|[?#])", re.I
+)
+RAW_IMAGE_URL_RE = re.compile(
+    r'''(?:"|')((?:https?:)?//[^"'<>\\\s]+?(?:jpe?g|png|webp|gif)(?:\?[^"'<>\\\s]*)?)(?:"|')''',
+    re.I,
+)
+IMG_ATTRS = (
+    "src", "data-src", "data-image", "data-original", "data-lazy-src",
+    "data-url", "content"
+)
+
+
+class RateLimiter:
+    def __init__(self, min_interval: float):
+        self.min_interval = max(0.0, min_interval)
+        self.lock = threading.Lock()
+        self.last = 0.0
+
+    def wait(self) -> None:
+        with self.lock:
+            now = time.monotonic()
+            pause = self.min_interval - (now - self.last)
+            if pause > 0:
+                time.sleep(pause)
+            self.last = time.monotonic()
+
+
+@dataclass(frozen=True)
+class LiveCandidate:
+    image_url: str
+    source_page: str
+    fetch_url: str
+
+
+@dataclass
+class LiveResult:
+    score: float
+    inliers: int
+    good_matches: int
+    method: str
+    image_url: str
+    fetch_url: str
+    source_page: str
+    width: int
+    height: int
+    local_image: str = ""
+    error: str = ""
+
+
+def request_with_retry(
+    session: requests.Session,
+    url: str,
+    *,
+    limiter: RateLimiter,
+    timeout=(15, 60),
+    stream=False,
+    attempts=5,
+) -> requests.Response:
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            limiter.wait()
+            response = session.get(
+                url,
+                timeout=timeout,
+                stream=stream,
+                allow_redirects=True,
+                headers={"User-Agent": USER_AGENT},
+            )
+            if response.status_code in (429, 500, 502, 503, 504):
+                retry_after = response.headers.get("Retry-After")
+                if retry_after and retry_after.replace(".", "", 1).isdigit():
+                    delay = float(retry_after)
+                else:
+                    delay = min(45, 2 ** attempt)
+                time.sleep(delay)
+                continue
+            response.raise_for_status()
+            return response
+        except Exception as exc:
+            last_error = exc
+            time.sleep(min(45, 2 ** attempt))
+    raise RuntimeError(f"Request failed: {url} ({last_error})")
+
+
+def clean_url(raw: str, page_url: str) -> Optional[str]:
+    if not raw:
+        return None
+    value = html.unescape(raw.strip())
+    value = value.replace("\\u002F", "/").replace("\\/", "/")
+    if value.startswith("//"):
+        value = "https:" + value
+    if value.startswith(("data:", "blob:", "javascript:", "mailto:", "tel:")):
+        return None
+    absolute = urljoin(page_url, value)
+    parsed = urlparse(absolute)
+    if parsed.scheme not in ("http", "https"):
+        return None
+    return absolute
+
+
+def is_live_page_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = parsed.netloc.lower().split(":")[0]
+    if host not in ("thecobrasnake.com", "www.thecobrasnake.com"):
+        return False
+    path = parsed.path.lower()
+    if IMAGE_EXT_RE.search(path):
+        return False
+    if path.startswith(("/cart", "/account", "/search")):
+        return False
+    return True
+
+
+def is_probable_image_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    path = parsed.path.lower()
+    if IMAGE_EXT_RE.search(url):
+        return True
+    return any(
+        token in host or token in path
+        for token in (
+            "images.squarespace-cdn.com",
+            "static1.squarespace.com",
+            "/content/v1/",
+            "/s/",
+        )
+    )
+
+
+def low_bandwidth_fetch_url(url: str, width: int = 750) -> str:
+    parsed = urlparse(url)
+    if "squarespace" not in parsed.netloc.lower():
+        return url
+    query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    query["format"] = f"{width}w"
+    return urlunparse(parsed._replace(query=urlencode(query)))
+
+
+def sitemap_urls(
+    session: requests.Session,
+    limiter: RateLimiter,
+    sitemap_url: str,
+    max_sitemaps: int = 20,
+) -> set[str]:
+    pages: set[str] = set()
+    pending = [sitemap_url]
+    visited = set()
+
+    while pending and len(visited) < max_sitemaps:
+        current = pending.pop(0)
+        if current in visited:
+            continue
+        visited.add(current)
+        try:
+            response = request_with_retry(session, current, limiter=limiter)
+            root = ET.fromstring(response.content)
+        except Exception:
+            continue
+
+        for node in root.iter():
+            if not node.tag.lower().endswith("loc") or not node.text:
+                continue
+            loc = node.text.strip()
+            if loc.lower().endswith(".xml"):
+                pending.append(loc)
+            elif is_live_page_url(loc):
+                pages.add(loc)
+    return pages
+
+
+def extract_from_page(page_url: str, body: bytes) -> tuple[set[str], set[str]]:
+    soup = BeautifulSoup(body, "html.parser")
+    page_links: set[str] = set()
+    image_urls: set[str] = set()
+
+    for tag in soup.find_all("a", href=True):
+        value = clean_url(tag.get("href", ""), page_url)
+        if value and is_live_page_url(value):
+            parsed = urlparse(value)
+            page_links.add(urlunparse(parsed._replace(fragment="")))
+
+    for tag in soup.find_all(["img", "source", "meta", "a"]):
+        for attr in IMG_ATTRS:
+            value = tag.get(attr)
+            if isinstance(value, str):
+                absolute = clean_url(value, page_url)
+                if absolute and is_probable_image_url(absolute):
+                    image_urls.add(absolute)
+
+        for attr in ("srcset", "data-srcset"):
+            srcset = tag.get(attr)
+            if not isinstance(srcset, str):
+                continue
+            for item in srcset.split(","):
+                raw = item.strip().split(" ")[0]
+                absolute = clean_url(raw, page_url)
+                if absolute and is_probable_image_url(absolute):
+                    image_urls.add(absolute)
+
+        href = tag.get("href")
+        if isinstance(href, str):
+            absolute = clean_url(href, page_url)
+            if absolute and is_probable_image_url(absolute):
+                image_urls.add(absolute)
+
+    text = body.decode("utf-8", "ignore")
+    text = text.replace("\\u002F", "/").replace("\\/", "/")
+    for match in RAW_IMAGE_URL_RE.finditer(text):
+        absolute = clean_url(match.group(1), page_url)
+        if absolute and is_probable_image_url(absolute):
+            image_urls.add(absolute)
+
+    return page_links, image_urls
+
+
+def canonical_image_key(url: str) -> str:
+    parsed = urlparse(url)
+    return urlunparse(parsed._replace(query="", fragment=""))
+
+
+def crawl_live_site(
+    session: requests.Session,
+    limiter: RateLimiter,
+    page_limit: int,
+) -> list[LiveCandidate]:
+    discovered_pages = set(DEFAULT_SEEDS)
+    discovered_pages.update(
+        sitemap_urls(session, limiter, urljoin(BASE_URL, "sitemap.xml"))
+    )
+    queue = sorted(discovered_pages)
+    visited_pages: set[str] = set()
+    candidates: dict[str, LiveCandidate] = {}
+
+    progress = tqdm(
+        total=page_limit if page_limit else None,
+        desc="Scanning live gallery pages",
+        unit="page",
+    )
+    try:
+        while queue and (page_limit <= 0 or len(visited_pages) < page_limit):
+            page_url = queue.pop(0)
+            if page_url in visited_pages:
+                continue
+            visited_pages.add(page_url)
+            try:
+                response = request_with_retry(session, page_url, limiter=limiter)
+                content_type = response.headers.get("Content-Type", "").lower()
+                if (
+                    "html" not in content_type
+                    and b"<html" not in response.content[:1000].lower()
+                ):
+                    progress.update(1)
+                    continue
+                links, images = extract_from_page(page_url, response.content)
+            except Exception:
+                progress.update(1)
+                continue
+
+            for link in sorted(links):
+                if link not in visited_pages and link not in discovered_pages:
+                    discovered_pages.add(link)
+                    queue.append(link)
+
+            for image_url in sorted(images):
+                key = canonical_image_key(image_url)
+                if key not in candidates:
+                    candidates[key] = LiveCandidate(
+                        image_url=image_url,
+                        source_page=page_url,
+                        fetch_url=low_bandwidth_fetch_url(image_url),
+                    )
+
+            progress.set_postfix(
+                pages=len(visited_pages),
+                images=len(candidates),
+            )
+            progress.update(1)
+    finally:
+        progress.close()
+
+    return [candidates[key] for key in sorted(candidates)]
+
+
+def fetch_bytes(
+    session: requests.Session,
+    url: str,
+    limiter: RateLimiter,
+) -> bytes:
+    response = request_with_retry(
+        session,
+        url,
+        limiter=limiter,
+        stream=True,
+        timeout=(15, 75),
+    )
+    content_type = response.headers.get("Content-Type", "").lower()
+    if "text/html" in content_type:
+        raise RuntimeError("Server returned HTML instead of an image")
+
+    chunks = []
+    total = 0
+    for chunk in response.iter_content(chunk_size=64 * 1024):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > MAX_DOWNLOAD_BYTES:
+            raise RuntimeError("Image exceeded safety size limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def process_candidate(
+    candidate: LiveCandidate,
+    matcher: FeatureMatcher,
+    output_dir: Path,
+    limiter: RateLimiter,
+    save_threshold: int,
+    save_score: float,
+) -> LiveResult:
+    session = requests.Session()
+    try:
+        data = fetch_bytes(session, candidate.fetch_url, limiter)
+        image = load_image_from_bytes(data)
+        if image is None:
+            raise RuntimeError("Could not decode image")
+        h, w = image.shape[:2]
+        if min(h, w) < 45:
+            raise RuntimeError("Image too small")
+
+        score, inliers, good = matcher.compare(image)
+        local_image = ""
+        if inliers >= save_threshold or score >= save_score:
+            extension = Path(urlparse(candidate.image_url).path).suffix.lower()
+            if extension not in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+                extension = ".jpg"
+            filename = safe_filename(candidate.image_url, extension)
+            target = output_dir / "candidate_images" / filename
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            local_image = f"candidate_images/{filename}"
+
+        return LiveResult(
+            score=score,
+            inliers=inliers,
+            good_matches=good,
+            method=matcher.method,
+            image_url=candidate.image_url,
+            fetch_url=candidate.fetch_url,
+            source_page=candidate.source_page,
+            width=w,
+            height=h,
+            local_image=local_image,
+        )
+    except Exception as exc:
+        return LiveResult(
+            score=0.0,
+            inliers=0,
+            good_matches=0,
+            method=matcher.method,
+            image_url=candidate.image_url,
+            fetch_url=candidate.fetch_url,
+            source_page=candidate.source_page,
+            width=0,
+            height=0,
+            error=str(exc)[:300],
+        )
+    finally:
+        session.close()
+
+
+def write_outputs(
+    results: list[LiveResult],
+    output_dir: Path,
+    top_n: int,
+) -> None:
+    ranked = sorted(
+        [r for r in results if not r.error],
+        key=lambda r: (r.score, r.inliers, r.good_matches),
+        reverse=True,
+    )[:top_n]
+
+    fields = [
+        "score", "inliers", "good_matches", "method", "image_url",
+        "fetch_url", "source_page", "width", "height",
+        "local_image", "error",
+    ]
+    with (output_dir / "matches.csv").open(
+        "w", newline="", encoding="utf-8"
+    ) as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        for result in ranked:
+            writer.writerow(asdict(result))
+
+    cards = []
+    for i, result in enumerate(ranked, 1):
+        image_src = result.local_image or result.fetch_url
+        cards.append(f'''
+<article class="card">
+  <a href="{html.escape(result.image_url)}" target="_blank" rel="noreferrer">
+    <img src="{html.escape(image_src)}" loading="lazy" alt="Candidate {i}">
+  </a>
+  <div class="details">
+    <h2>#{i} — score {result.score:.1f}</h2>
+    <p><b>Geometric inliers:</b> {result.inliers}
+       &nbsp; <b>Good feature matches:</b> {result.good_matches}</p>
+    <p><a href="{html.escape(result.source_page)}" target="_blank"
+       rel="noreferrer">Open live gallery page</a></p>
+    <p><a href="{html.escape(result.image_url)}" target="_blank"
+       rel="noreferrer">Open live image</a></p>
+    <p class="url">{html.escape(result.image_url)}</p>
+  </div>
+</article>
+''')
+
+    page = f'''<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Live Cobrasnake matches</title>
+<style>
+body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+       margin: 24px; background: #f4f4f4; }}
+h1 {{ margin-bottom: 4px; }}
+.note {{ color: #555; margin-top: 0; }}
+.grid {{ display: grid;
+         grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+         gap: 18px; }}
+.card {{ background: white; border: 1px solid #ddd;
+         border-radius: 12px; overflow: hidden; }}
+.card img {{ width: 100%; height: 320px; object-fit: contain;
+             background: #111; display: block; }}
+.details {{ padding: 14px; }}
+.details h2 {{ margin: 0 0 8px; font-size: 18px; }}
+.details p {{ margin: 6px 0; }}
+.url {{ overflow-wrap: anywhere; font-size: 12px; color: #555; }}
+</style>
+</head>
+<body>
+<h1>Top matches from the live Cobrasnake website</h1>
+<p class="note">Images were compared temporarily; only plausible candidates were saved.</p>
+<div class="grid">{''.join(cards)}</div>
+</body>
+</html>
+'''
+    (output_dir / "top_matches.html").write_text(page, encoding="utf-8")
+
+
+def collect_refs(path_text: str) -> list[Path]:
+    path = Path(path_text).expanduser().resolve()
+    if path.is_file():
+        return [path]
+    if not path.is_dir():
+        raise FileNotFoundError(path)
+    supported = {
+        ".jpg", ".jpeg", ".png", ".webp", ".gif",
+        ".bmp", ".tif", ".tiff",
+    }
+    refs = sorted(
+        p for p in path.iterdir() if p.suffix.lower() in supported
+    )
+    if not refs:
+        raise RuntimeError(f"No reference images found in {path}")
+    return refs
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Search only the current live thecobrasnake.com website."
+    )
+    parser.add_argument("--refs", default="references")
+    parser.add_argument("--output", default="cobrasnake_live_results")
+    parser.add_argument("--top", type=int, default=75)
+    parser.add_argument("--workers", type=int, default=3)
+    parser.add_argument("--delay", type=float, default=0.30)
+    parser.add_argument(
+        "--page-limit",
+        type=int,
+        default=0,
+        help="Maximum live pages to scan; 0 means all discovered pages",
+    )
+    parser.add_argument(
+        "--max-images",
+        type=int,
+        default=0,
+        help="Maximum live images to compare; 0 means all",
+    )
+    parser.add_argument(
+        "--image-offset",
+        type=int,
+        default=0,
+        help="Skip this many discovered live images before comparing",
+    )
+    parser.add_argument(
+        "--save-inliers",
+        type=int,
+        default=4,
+        help="Only save images with at least this many geometric inliers",
+    )
+    parser.add_argument(
+        "--save-score",
+        type=float,
+        default=45,
+        help="Also save images with at least this score",
+    )
+    args = parser.parse_args()
+
+    output_dir = Path(args.output).expanduser().resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    refs = collect_refs(args.refs)
+    print("Preparing crop-resistant matcher from:")
+    for ref in refs:
+        print(f"  - {ref}")
+    matcher = FeatureMatcher(refs)
+    print(
+        f"Matcher: {matcher.method}; "
+        f"reference variants: {len(matcher.references)}"
+    )
+
+    limiter = RateLimiter(args.delay)
+    session = requests.Session()
+    session.headers.update({"User-Agent": USER_AGENT})
+
+    print("\nPhase 1: crawling only the current live Cobrasnake website...")
+    candidates = crawl_live_site(session, limiter, args.page_limit)
+    session.close()
+
+    if args.image_offset < 0:
+        parser.error("--image-offset must be 0 or greater")
+    if args.max_images < 0:
+        parser.error("--max-images must be 0 or greater")
+
+    total_candidates = len(candidates)
+    if args.image_offset:
+        candidates = candidates[args.image_offset:]
+    if args.max_images > 0:
+        candidates = candidates[:args.max_images]
+
+    print(f"\nUnique live images found: {total_candidates:,}")
+    if args.image_offset or args.max_images:
+        end = args.image_offset + len(candidates)
+        print(
+            f"Comparing image slice: {args.image_offset:,} to {end:,} "
+            f"({len(candidates):,} images)"
+        )
+    print(
+        "Phase 2: comparing them one at a time. They are fetched "
+        "temporarily and discarded unless they look like a match.\n"
+    )
+
+    results: list[LiveResult] = []
+    try:
+        with ThreadPoolExecutor(
+            max_workers=max(1, min(args.workers, 6))
+        ) as executor:
+            futures = {
+                executor.submit(
+                    process_candidate,
+                    candidate,
+                    matcher,
+                    output_dir,
+                    limiter,
+                    args.save_inliers,
+                    args.save_score,
+                ): candidate
+                for candidate in candidates
+            }
+            for future in tqdm(
+                as_completed(futures),
+                total=len(futures),
+                desc="Comparing live images",
+                unit="image",
+            ):
+                results.append(future.result())
+    except KeyboardInterrupt:
+        print("\nStopped early. Writing the matches found so far.")
+
+    write_outputs(results, output_dir, args.top)
+    ranked = sorted(
+        [r for r in results if not r.error],
+        key=lambda r: (r.score, r.inliers, r.good_matches),
+        reverse=True,
+    )
+
+    print("\nFinished.")
+    print(f"Open:\n  {output_dir / 'top_matches.html'}")
+    if ranked:
+        best = ranked[0]
+        print(
+            f"\nBest result: inliers={best.inliers}, "
+            f"good_matches={best.good_matches}, "
+            f"score={best.score:.1f}\n"
+            f"Gallery: {best.source_page}\n"
+            f"Image: {best.image_url}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

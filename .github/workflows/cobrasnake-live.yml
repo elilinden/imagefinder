@@ -1,0 +1,98 @@
+name: Cobrasnake live matcher
+
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_size:
+        description: Images to compare per chunk
+        default: "18000"
+        required: true
+      page_limit:
+        description: Live pages to crawl first; 0 means all discovered pages
+        default: "0"
+        required: true
+      workers:
+        description: Parallel image workers per chunk
+        default: "4"
+        required: true
+
+jobs:
+  scan:
+    name: Scan chunk ${{ matrix.chunk }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run matcher chunk
+        env:
+          CHUNK: ${{ matrix.chunk }}
+          CHUNK_SIZE: ${{ inputs.chunk_size }}
+          PAGE_LIMIT: ${{ inputs.page_limit }}
+          WORKERS: ${{ inputs.workers }}
+        run: |
+          offset=$((CHUNK * CHUNK_SIZE))
+          python live_cobrasnake_matcher.py \
+            --refs references \
+            --output "cobrasnake_live_results_chunk_${CHUNK}" \
+            --top 75 \
+            --workers "${WORKERS}" \
+            --page-limit "${PAGE_LIMIT}" \
+            --image-offset "${offset}" \
+            --max-images "${CHUNK_SIZE}" \
+            --save-inliers 8 \
+            --save-score 1000000000
+
+      - name: Upload chunk results
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-results-${{ matrix.chunk }}
+          path: cobrasnake_live_results_chunk_${{ matrix.chunk }}
+          retention-days: 7
+
+  combine:
+    name: Combine results
+    runs-on: ubuntu-latest
+    needs: scan
+    if: always()
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Download chunk results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-results-*
+          path: downloaded-chunks
+
+      - name: Combine chunk results
+        run: python combine_live_results.py --input downloaded-chunks --output cobrasnake_live_combined --top 75
+
+      - name: Upload combined results
+        uses: actions/upload-artifact@v4
+        with:
+          name: cobrasnake-live-combined
+          path: cobrasnake_live_combined
+          retention-days: 7
